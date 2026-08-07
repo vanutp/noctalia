@@ -67,18 +67,27 @@ void Collapsible::setBody(std::unique_ptr<Node> body) {
     m_bodyNode = m_clipContainer->addChild(std::move(body));
     m_bodyNode->setPosition(0.0F, 0.0F);
   }
-  const bool hasBody = m_bodyNode != nullptr;
-  if (m_chevron != nullptr) {
-    m_chevron->setVisible(hasBody);
-  }
-  if (m_headerInput != nullptr) {
-    m_headerInput->setEnabled(hasBody);
-  }
+  syncHeaderToggle();
   m_bodyNaturalHeight = 0.0F;
   markLayoutDirty();
 }
 
 void Collapsible::setOnToggle(std::function<void(bool)> callback) { m_onToggle = std::move(callback); }
+
+void Collapsible::setHeaderToggles(bool toggles) {
+  m_headerToggles = toggles;
+  syncHeaderToggle();
+}
+
+void Collapsible::syncHeaderToggle() {
+  const bool enabled = m_headerToggles && m_bodyNode != nullptr;
+  if (m_chevron != nullptr) {
+    m_chevron->setVisible(enabled);
+  }
+  if (m_headerInput != nullptr) {
+    m_headerInput->setEnabled(enabled);
+  }
+}
 
 void Collapsible::setExpanded(bool expanded) {
   if (m_expanded == expanded) {

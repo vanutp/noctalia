@@ -24,10 +24,14 @@ public:
   void setHeaderPadding(float vertical, float horizontal);
   // Fires when the header toggles the section, not when the state is set programmatically.
   void setOnToggle(std::function<void(bool expanded)> callback);
+  // When off, clicking the header no longer toggles the section and the chevron is hidden; the
+  // owner toggles it through setExpanded() from a control of its own.
+  void setHeaderToggles(bool toggles);
 
   bool expanded() const noexcept { return m_expanded; }
 
 private:
+  void syncHeaderToggle();
   void applyExpandedProgress(float t);
   void doLayout(Renderer& renderer) override;
   LayoutSize doMeasure(Renderer& renderer, const LayoutConstraints& constraints) override;
@@ -49,4 +53,5 @@ private:
   float m_headerPaddingV = 0.0F;
   float m_headerPaddingH = Style::spaceMd;
   bool m_expanded = false;
+  bool m_headerToggles = true;
 };

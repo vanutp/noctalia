@@ -7,7 +7,7 @@
 #include "dbus/network/network_display.h"
 #include "i18n/i18n.h"
 #include "render/core/renderer.h"
-#include "render/scene/input_area.h"
+#include "shell/control_center/tabs/network_row.h"
 #include "shell/panel/panel_manager.h"
 #include "ui/builders.h"
 #include "ui/controls/collapsible.h"
@@ -109,30 +109,11 @@ namespace {
     return {};
   }
 
-  std::string currentTitle(const NetworkState& s, const CellularModemInfo* modem) {
-    if (s.kind == NetworkConnectivity::Wireless && s.connected && !s.ssid.empty()) {
-      return s.ssid;
-    }
-    if (s.kind == NetworkConnectivity::Wired && s.connected) {
-      return s.interfaceName.empty() ? i18n::tr("control-center.network.wired-connection") : s.interfaceName;
-    }
-    if (s.kind == NetworkConnectivity::Cellular && s.connected) {
-      if (modem != nullptr && !modem->operatorName.empty()) {
-        return modem->operatorName;
-      }
-      return i18n::tr("control-center.network.cellular-connection");
-    }
-    return i18n::tr("control-center.network.not-connected");
-  }
-
-  std::string currentDetail(const NetworkState& s, const std::string& externalIp, const CellularModemInfo* modem) {
-    if (!s.connected) {
-      if (s.kind == NetworkConnectivity::Cellular && modem != nullptr) {
-        return cellularStateText(modem->state);
-      }
-      return s.wirelessEnabled ? i18n::tr("control-center.network.wifi-on")
-                               : i18n::tr("control-center.network.wifi-off");
-    }
+  // Subtitle of a connected row: its own address, plus the WAN address when this
+  // link is the one carrying the default route — the WAN address is a property of
+  // that route, so it would be a lie under any other link.
+  std::string
+  connectedDetail(const std::string& ipv4, std::uint32_t frequencyMhz, bool isPrimary, const std::string& externalIp) {
     std::string out;
     const auto append = [&out](std::string_view part) {
       if (!out.empty()) {
@@ -140,33 +121,17 @@ namespace {
       }
       out += part;
     };
-    if (!s.ipv4.empty()) {
-      append(s.ipv4);
+    if (!ipv4.empty()) {
+      append(ipv4);
     }
-    if (s.kind == NetworkConnectivity::Wireless) {
-      if (s.signalStrength > 0) {
-        append(std::to_string(static_cast<int>(s.signalStrength)) + "%");
-      }
-      if (const char* band = network_display::wifiFrequencyBandLabel(s.frequencyMhz); band != nullptr) {
-        append(band);
-      }
+    if (const char* band = network_display::wifiFrequencyBandLabel(frequencyMhz); band != nullptr) {
+      append(band);
     }
-    if (s.kind == NetworkConnectivity::Cellular && modem != nullptr) {
-      if (!out.empty()) {
-        out += "  •  ";
-      }
-      out += std::to_string(static_cast<int>(modem->signalQuality)) + "%";
-      if (const char* tech = cellularAccessTechnologyName(modem->accessTechnologies); tech[0] != '\0') {
-        out += "  •  ";
-        out += tech;
-      }
-    }
-    if (!externalIp.empty()) {
+    if (isPrimary && !externalIp.empty()) {
       append(i18n::tr("control-center.network.external-ip", "ip", externalIp));
     }
     return out;
   }
-
   const char* cellularGlyphFor(const CellularModemInfo& modem) {
     return modem.enabled() ? network_display::cellularGlyphForSignal(modem.signalQuality)
                            : network_display::cellularOffGlyph();
@@ -241,19 +206,42 @@ namespace {
 
 } // namespace
 
+// NetworkRowBase with the click handed to the AccessPointRow that owns it.
+class AccessPointHeader : public NetworkRowBase {
+public:
+  AccessPointHeader(float scale, bool primary, std::function<void()> onClick)
+      : NetworkRowBase(scale, primary), m_onClick(std::move(onClick)) {}
+
+  using NetworkRowBase::addPrimaryBadge;
+  using NetworkRowBase::addTitleColumn;
+  using NetworkRowBase::finishRow;
+
+private:
+  void onRowClicked() override { m_onClick(); }
+
+  std::function<void()> m_onClick;
+};
+
+// The row click connects (or promotes a connected link), so expanding is left to
+// its own button instead of the header.
 class AccessPointRow : public Collapsible {
 public:
   AccessPointRow(
-      float scale, AccessPointInfo ap, bool saved, std::optional<std::int32_t> priority,
-      std::function<void(const AccessPointInfo&)> onActivate, std::function<void()> onDisconnect,
-      std::function<void(const AccessPointInfo&)> onForget,
-      std::function<void(const AccessPointInfo&, std::int32_t)> onPriority
+      float scale, AccessPointInfo ap, bool saved, bool primary, bool showPrimaryBadge,
+      std::optional<std::int32_t> priority, std::function<void(const AccessPointInfo&)> onActivate,
+      std::function<void(const AccessPointInfo&)> onForget, std::function<void()> onDisconnect,
+      std::function<void()> onMakePrimary, std::function<void(const AccessPointInfo&, std::int32_t)> onPriority
   )
-      : m_ap(std::move(ap)), m_onActivate(std::move(onActivate)), m_onDisconnect(std::move(onDisconnect)),
-        m_onForget(std::move(onForget)), m_onPriority(std::move(onPriority)) {
+      : m_ap(std::move(ap)), m_onActivate(std::move(onActivate)), m_onForget(std::move(onForget)),
+        m_onDisconnect(std::move(onDisconnect)), m_onMakePrimary(std::move(onMakePrimary)),
+        m_onPriority(std::move(onPriority)) {
     applyExpandableRowStyle(*this, scale);
+    setHeaderPadding(0.0F, 0.0F);
+    setHeaderToggles(false);
 
-    auto header = makeExpandableRowHeader(scale);
+    auto header = std::make_unique<AccessPointHeader>(scale, primary, [this] { onRowClicked(); });
+    m_header = header.get();
+
     header->addChild(
         ui::glyph({
             .out = &m_signalGlyph,
@@ -262,15 +250,13 @@ public:
             .color = colorSpecFromRole(ColorRole::OnSurface),
         })
     );
-    header->addChild(
-        ui::label({
-            .text = m_ap.ssid,
-            .fontSize = Style::fontSizeBody * scale,
-            .fontWeight = m_ap.active ? FontWeight::Bold : FontWeight::Normal,
-            .color = colorSpecFromRole(ColorRole::OnSurface),
-            .flexGrow = 1.0F,
-        })
-    );
+
+    header->addTitleColumn(scale, m_ap.ssid, m_ap.active);
+
+    if (showPrimaryBadge) {
+      header->addPrimaryBadge(scale);
+    }
+
     if (m_ap.secured) {
       header->addChild(
           ui::glyph({
@@ -280,6 +266,7 @@ public:
           })
       );
     }
+
     header->addChild(
         ui::label({
             .out = &m_signalValue,
@@ -289,26 +276,54 @@ public:
         })
     );
 
+    const bool hasAction = m_ap.active || saved;
+    Button* actionButton = nullptr;
+    auto action = ui::button({
+        .out = &actionButton,
+        .glyphSize = Style::baseGlyphSize * scale,
+        .variant = m_ap.active ? ButtonVariant::Destructive : ButtonVariant::Ghost,
+        .padding = Style::spaceXs * scale,
+        .styleRadius = Style::radiusSm,
+        .styleRadiusScale = scale,
+        .visible = hasAction,
+        .participatesInLayout = hasAction,
+    });
     if (m_ap.active) {
-      header->addChild(makeRowActionButton("plug-off", ButtonVariant::Destructive, scale, [this] {
+      action->setGlyph("plug-off");
+      action->setOnClick([this]() {
         if (m_onDisconnect) {
           m_onDisconnect();
         }
-      }));
-    } else {
-      header->addChild(makeRowActionButton("plug", ButtonVariant::Default, scale, [this] {
-        if (m_onActivate) {
-          m_onActivate(m_ap);
-        }
-      }));
-    }
-    if (saved) {
-      header->addChild(makeRowActionButton("trash", ButtonVariant::Ghost, scale, [this] {
+      });
+    } else if (saved) {
+      action->setGlyph("trash");
+      action->setOnClick([this] {
         if (m_onForget) {
           m_onForget(m_ap);
         }
-      }));
+      });
     }
+    header->addChild(std::move(action));
+
+    header->addChild(
+        ui::button({
+            .out = &m_expandButton,
+            .glyph = "chevron-down",
+            .glyphSize = Style::baseGlyphSize * scale,
+            .variant = ButtonVariant::Ghost,
+            .padding = Style::spaceXs * scale,
+            .styleRadius = Style::radiusSm,
+            .styleRadiusScale = scale,
+            .visible = priority.has_value(),
+            .participatesInLayout = priority.has_value(),
+            .onClick = [this] {
+              setExpanded(!expanded());
+              syncExpandGlyph();
+            },
+        })
+    );
+
+    header->finishRow(actionButton);
     setHeader(std::move(header));
 
     if (priority.has_value()) {
@@ -338,6 +353,13 @@ public:
 
   const std::string& ssid() const noexcept { return m_ap.ssid; }
 
+  bool setDetail(const std::string& text) { return m_header->setDetail(text); }
+
+  void restoreExpanded(bool expanded) {
+    setExpandedImmediate(expanded);
+    syncExpandGlyph();
+  }
+
   // Refresh the values that move while a scan runs: the signal glyph and percent.
   // Everything else about the row is structural and belongs to the list key.
   // Returns true when a value actually changed, i.e. the row needs relayout.
@@ -354,11 +376,30 @@ public:
   }
 
 private:
+  // A connected row is promoted to primary rather than torn down; disconnecting
+  // stayed on the button.
+  void onRowClicked() {
+    if (m_ap.active) {
+      if (m_onMakePrimary) {
+        m_onMakePrimary();
+      }
+      return;
+    }
+    if (m_onActivate) {
+      m_onActivate(m_ap);
+    }
+  }
+
+  void syncExpandGlyph() { m_expandButton->setGlyph(expanded() ? "chevron-up" : "chevron-down"); }
+
   AccessPointInfo m_ap;
   std::function<void(const AccessPointInfo&)> m_onActivate;
-  std::function<void()> m_onDisconnect;
   std::function<void(const AccessPointInfo&)> m_onForget;
+  std::function<void()> m_onDisconnect;
+  std::function<void()> m_onMakePrimary;
   std::function<void(const AccessPointInfo&, std::int32_t)> m_onPriority;
+  AccessPointHeader* m_header = nullptr;
+  Button* m_expandButton = nullptr;
   Glyph* m_signalGlyph = nullptr;
   Label* m_signalValue = nullptr;
 };
@@ -461,53 +502,6 @@ std::unique_ptr<Flex> NetworkTab::create() {
       .align = FlexAlign::Stretch,
       .gap = Style::spaceMd * scale,
   });
-
-  auto currentCard = ui::column({
-      .out = &m_currentCard,
-      .configure = [scale, opacity = panelCardOpacity()](Flex& card) { applySectionCardStyle(card, scale, opacity); },
-  });
-  addTitle(*currentCard, i18n::tr("control-center.network.current-connection"), scale);
-
-  auto connRow = ui::row(
-      {.out = &m_currentRow, .align = FlexAlign::Center, .gap = Style::spaceSm * scale},
-      ui::label({
-          .out = &m_currentTitle,
-          .fontSize = Style::fontSizeBody * scale,
-          .fontWeight = FontWeight::Bold,
-          .color = colorSpecFromRole(ColorRole::OnSurface),
-      }),
-      ui::label({
-          .out = &m_currentDetail,
-          .fontSize = Style::fontSizeCaption * scale,
-          .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
-          .flexGrow = 1.0F,
-      }),
-      ui::button({
-          .out = &m_disconnectButton,
-          .glyph = "plug-off",
-          .glyphSize = Style::baseGlyphSize * scale,
-          .variant = ButtonVariant::Destructive,
-          .padding = Style::spaceXs * scale,
-          .styleRadius = Style::radiusSm,
-          .styleRadiusScale = scale,
-          .onClick = [this] {
-            if (m_network == nullptr || m_actionPending) {
-              return;
-            }
-            const bool wasConnected = m_network->state().connected;
-            if (wasConnected) {
-              m_network->disconnect();
-            } else if (!m_network->activateWiredConnection()) {
-              return;
-            }
-            beginPendingAction(wasConnected);
-            PanelManager::instance().refresh();
-          },
-      })
-  );
-  currentCard->addChild(std::move(connRow));
-
-  tab->addChild(std::move(currentCard));
 
   auto passwordCard = ui::column({
       .out = &m_passwordCard,
@@ -760,7 +754,7 @@ void NetworkTab::doLayout(Renderer& renderer, float contentWidth, float bodyHeig
   rebuildApList(renderer);
   syncApRows();
   syncCellularCard();
-  syncCurrentCard();
+  syncLiveState(renderer);
   m_rootLayout->layout(renderer);
 }
 
@@ -774,14 +768,11 @@ void NetworkTab::doUpdate(Renderer& renderer) {
   if (listChanged && m_list != nullptr) {
     m_list->layout(renderer);
   }
-  syncCurrentCard();
+  syncLiveState(renderer);
 }
 
 void NetworkTab::onClose() {
   m_rootLayout = nullptr;
-  m_currentCard = nullptr;
-  m_currentTitle = nullptr;
-  m_currentDetail = nullptr;
   m_passwordCard = nullptr;
   m_passwordTitle = nullptr;
   m_passwordInput = nullptr;
@@ -802,19 +793,16 @@ void NetworkTab::onClose() {
   m_rescanButton = nullptr;
   m_wifiToggle = nullptr;
   m_scanSpinner = nullptr;
-  m_currentRow = nullptr;
-  m_disconnectButton = nullptr;
   m_cellularToggle = nullptr;
   m_cellularRows.clear();
   m_cellularTogglePending = false;
   m_cellularTogglePendingTimer.stop();
   m_apRows.clear();
+  m_wiredRows.clear();
   m_lastStructureKey.clear();
   m_lastListWidth = -1.0F;
   m_pendingAccessPoint.reset();
   m_active = false;
-  m_actionPending = false;
-  m_actionPendingTimer.stop();
   m_wifiTogglePending = false;
   m_wifiToggleWriteComplete = false;
   m_wifiToggleTargetObserved = false;
@@ -1074,30 +1062,40 @@ void NetworkTab::clearPasswordPrompt() {
 
 bool NetworkTab::networkAvailable() const noexcept { return m_network != nullptr && m_network->available(); }
 
-void NetworkTab::syncCurrentCard() {
-  if (m_currentTitle == nullptr || m_currentDetail == nullptr) {
-    return;
+// Physical links that are up right now. The promote affordance and its badge only
+// make sense once there is more than one, since a lone link is always primary.
+int NetworkTab::activeLinkCount() const {
+  if (m_network == nullptr) {
+    return 0;
   }
-  if (!networkAvailable()) {
-    m_currentTitle->setText(i18n::tr("control-center.network.unavailable-title"));
-    m_currentDetail->setText(i18n::tr("control-center.network.unavailable-detail"));
-    if (m_currentRow != nullptr) {
-      m_currentRow->setVisible(false);
+  int count = 0;
+  for (const auto& ap : m_network->accessPoints()) {
+    if (ap.active) {
+      ++count;
+      break;
     }
-    return;
   }
-  if (m_currentRow != nullptr) {
-    m_currentRow->setVisible(true);
+  for (const auto& wired : m_network->wiredConnections()) {
+    if (wired.active) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool NetworkTab::isPrimaryDevice(const std::string& devicePath) const {
+  if (m_network == nullptr || devicePath.empty()) {
+    return false;
+  }
+  const std::string& primary = m_network->state().primaryDevicePath;
+  return !primary.empty() && primary == devicePath;
+}
+
+void NetworkTab::syncLiveState(Renderer& renderer) {
+  if (!networkAvailable()) {
+    return;
   }
   const NetworkState& s = m_network->state();
-  if (m_actionPending) {
-    const bool flipped = s.connected != m_actionPendingConnected;
-    const bool timedOut = std::chrono::steady_clock::now() - m_actionPendingSince > kActionPendingTimeout;
-    if (flipped || timedOut) {
-      m_actionPending = false;
-      m_actionPendingTimer.stop();
-    }
-  }
   if (m_wifiTogglePending) {
     if (s.wirelessEnabled == m_wifiToggleTarget) {
       m_wifiToggleTargetObserved = true;
@@ -1110,15 +1108,38 @@ void NetworkTab::syncCurrentCard() {
   }
   static const std::string kNoExternalIp;
   const std::string& externalIp = m_externalIpService != nullptr ? m_externalIpService->externalIp() : kNoExternalIp;
-  const CellularModemInfo* modem = m_modem != nullptr ? m_modem->primaryModem() : nullptr;
-  m_currentTitle->setText(currentTitle(s, modem));
-  m_currentDetail->setText(currentDetail(s, externalIp, modem));
-  if (m_disconnectButton != nullptr) {
-    const bool canReconnectWired = !s.connected && m_network->canActivateWiredConnection();
-    m_disconnectButton->setVisible(s.connected || canReconnectWired || m_actionPending);
-    m_disconnectButton->setGlyph(s.connected ? "plug-off" : "plug");
-    m_disconnectButton->setVariant(s.connected ? ButtonVariant::Destructive : ButtonVariant::Default);
-    m_disconnectButton->setEnabled(!m_actionPending);
+  // The addresses arrive after the rows are built (DHCP, then the WAN lookup), so
+  // showing them adds a line and the list has to be laid out again.
+  // Addresses are pushed per row rather than into one remembered "active" row:
+  // two NICs (or two radios) can be up at once, and each carries its own. A row
+  // that is not connected gets an empty detail, which hides the line.
+  bool detailChanged = false;
+  for (const auto& ap : m_network->accessPoints()) {
+    const auto it = m_apRows.find(ap.ssid);
+    if (it == m_apRows.end()) {
+      continue;
+    }
+    // The address comes from the link's own device, so it stays right when some
+    // other link is the primary one. The WAN address belongs to whichever link
+    // holds the default route, so it is asked per device too.
+    // The band comes from the state's associated BSS, so it only describes the
+    // link that is actually up.
+    const std::uint32_t frequencyMhz = s.kind == NetworkConnectivity::Wireless && s.connected ? s.frequencyMhz : 0;
+    const std::string detail =
+        ap.active ? connectedDetail(ap.ipv4, frequencyMhz, isPrimaryDevice(ap.devicePath), externalIp) : std::string{};
+    detailChanged = it->second->setDetail(detail) || detailChanged;
+  }
+  for (const auto& wired : m_network->wiredConnections()) {
+    const auto it = m_wiredRows.find(wired.path);
+    if (it == m_wiredRows.end()) {
+      continue;
+    }
+    const std::string detail =
+        wired.active ? connectedDetail(wired.ipv4, 0, isPrimaryDevice(wired.devicePath), externalIp) : std::string{};
+    detailChanged = it->second->setDetail(detail) || detailChanged;
+  }
+  if (detailChanged && m_list != nullptr) {
+    m_list->layout(renderer);
   }
   if (m_wifiToggle != nullptr) {
     m_wifiToggle->setChecked(m_wifiTogglePending ? m_wifiToggleTarget : s.wirelessEnabled);
@@ -1131,19 +1152,6 @@ void NetworkTab::syncCurrentCard() {
     } else if (!s.scanning && m_scanSpinner->spinning()) {
       m_scanSpinner->stop();
     }
-  }
-}
-
-void NetworkTab::beginPendingAction(bool wasConnected) {
-  m_actionPending = true;
-  m_actionPendingConnected = wasConnected;
-  m_actionPendingSince = std::chrono::steady_clock::now();
-  m_actionPendingTimer.start(kActionPendingTimeout + std::chrono::milliseconds(50), [] {
-    PanelManager::instance().requestUpdateOnly();
-    PanelManager::instance().requestRedraw();
-  });
-  if (m_disconnectButton != nullptr) {
-    m_disconnectButton->setEnabled(false);
   }
 }
 
@@ -1182,8 +1190,16 @@ void NetworkTab::handleWirelessEnabledCompletion(std::uint64_t generation, bool 
 // each carries, and how each activates. The signal strength is absent by design —
 // it refreshes in place through syncApRows(), so a scan update no longer tears the
 // list down. Access points arrive sorted, so a change in row order changes the key.
-std::string NetworkTab::structureKey(const std::vector<AccessPointInfo>& aps) const {
+std::string
+NetworkTab::structureKey(const std::vector<AccessPointInfo>& aps, const std::vector<WiredConnectionInfo>& wired) const {
   std::string key;
+  // Which link is primary and how many are up decide the badge and whether a row
+  // is clickable at all, so both belong to the structure.
+  key += "primary:";
+  key += m_network != nullptr ? m_network->state().primaryDevicePath : std::string{};
+  key += "\nactive:";
+  key += std::to_string(activeLinkCount());
+  key.push_back('\n');
   for (const auto& ap : aps) {
     key += ap.ssid;
     key.push_back(':');
@@ -1198,6 +1214,15 @@ std::string NetworkTab::structureKey(const std::vector<AccessPointInfo>& aps) co
       key.push_back(':');
       key += std::to_string(*priority);
     }
+    key.push_back('\n');
+  }
+  key += "---\n";
+  for (const auto& conn : wired) {
+    key += conn.path;
+    key.push_back(':');
+    key += conn.name;
+    key.push_back(':');
+    key += conn.active ? '1' : '0';
     key.push_back('\n');
   }
   const bool wirelessEnabled = m_network != nullptr && m_network->state().wirelessEnabled;
@@ -1238,7 +1263,9 @@ void NetworkTab::rebuildApList(Renderer& renderer) {
   if (m_network != nullptr) {
     aps = sortedAccessPoints(m_network->accessPoints());
   }
-  const std::string nextStructure = structureKey(aps);
+  static const std::vector<WiredConnectionInfo> kNoWired;
+  const auto& wired = m_network != nullptr ? m_network->wiredConnections() : kNoWired;
+  const std::string nextStructure = structureKey(aps, wired);
   if (listWidth == m_lastListWidth && nextStructure == m_lastStructureKey) {
     return;
   }
@@ -1302,8 +1329,12 @@ void NetworkTab::rebuildApList(Renderer& renderer) {
         }
         for (const auto& ap : bucket) {
           const bool saved = m_network != nullptr && m_network->hasSavedConnection(ap.ssid);
+          // Every access point on a radio shares its device path, so the active
+          // one has to be singled out or the whole list would go inert.
+          const bool primary = ap.active && isPrimaryDevice(ap.devicePath);
           auto row = std::make_unique<AccessPointRow>(
-              scale, ap, saved, m_network != nullptr ? m_network->connectionPriority(ap.ssid) : std::nullopt,
+              scale, ap, saved, primary, primary && activeLinkCount() > 1,
+              m_network != nullptr ? m_network->connectionPriority(ap.ssid) : std::nullopt,
               [this](const AccessPointInfo& clicked) {
                 if (clicked.active || m_network == nullptr) {
                   return;
@@ -1315,17 +1346,21 @@ void NetworkTab::rebuildApList(Renderer& renderer) {
                 }
                 m_network->activateAccessPoint(clicked);
               },
-              [this] {
-                if (m_network == nullptr || m_actionPending) {
-                  return;
-                }
-                m_network->disconnect();
-                beginPendingAction(true);
-                PanelManager::instance().refresh();
-              },
               [this](const AccessPointInfo& clicked) {
                 if (m_network != nullptr) {
                   m_network->forgetSsid(clicked.ssid);
+                }
+                PanelManager::instance().refresh();
+              },
+              [this, ap]() {
+                if (m_network != nullptr) {
+                  m_network->disconnectAccessPoint(ap);
+                }
+                PanelManager::instance().refresh();
+              },
+              [this, ap]() {
+                if (m_network != nullptr) {
+                  m_network->makePrimary(ap);
                 }
                 PanelManager::instance().refresh();
               },
@@ -1337,7 +1372,7 @@ void NetworkTab::rebuildApList(Renderer& renderer) {
           );
           auto* rowPtr = row.get();
           parent.addChild(std::move(row));
-          rowPtr->setExpandedImmediate(expandedSsids.contains(ap.ssid));
+          rowPtr->restoreExpanded(expandedSsids.contains(ap.ssid));
           m_apRows.emplace(rowPtr->ssid(), rowPtr);
         }
       };
@@ -1369,21 +1404,75 @@ void NetworkTab::rebuildApList(Renderer& renderer) {
   m_cellularToggle = nullptr;
   m_cellularRows.clear();
   m_apRows.clear();
+  m_wiredRows.clear();
 
   while (!m_list->children().empty()) {
     m_list->removeChild(m_list->children().front().get());
   }
 
+  const float opacity = panelCardOpacity();
   if (!networkAvailable()) {
-    m_list->addChild(
+    auto unavailableCard = ui::column({
+        .configure = [scale, opacity](Flex& card) { applySectionCardStyle(card, scale, opacity); },
+    });
+    addTitle(*unavailableCard, i18n::tr("control-center.network.unavailable-title"), scale);
+    unavailableCard->addChild(
         ui::label({
-            .text = i18n::tr("control-center.network.unavailable-title"),
+            .text = i18n::tr("control-center.network.unavailable-detail"),
             .fontSize = Style::fontSizeBody * scale,
             .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
         })
     );
+    m_list->addChild(std::move(unavailableCard));
   } else {
-    const float opacity = panelCardOpacity();
+    // Wired profiles exist only on backends that report them, so the card is
+    // absent entirely on a machine with no ethernet connection saved.
+    if (!wired.empty()) {
+      auto wiredCard = ui::column({
+          .configure = [scale, opacity](Flex& card) { applySectionCardStyle(card, scale, opacity); },
+      });
+      wiredCard->addChild(makeCardHeaderRow(i18n::tr("control-center.network.wired"), scale));
+
+      for (const auto& conn : wired) {
+        const bool primary = conn.active && isPrimaryDevice(conn.devicePath);
+        auto row = std::make_unique<ConnectionRow>(
+            renderer, scale,
+            ConnectionRowSpec{
+                .name = conn.name,
+                .glyph = conn.virtualLink ? "hierarchy-2" : "ethernet",
+                .active = conn.active,
+                .onActivate =
+                    [this, conn]() {
+                      if (m_network != nullptr) {
+                        m_network->activateWiredConnection(conn);
+                      }
+                      PanelManager::instance().refresh();
+                    },
+                .onDeactivate =
+                    [this, conn]() {
+                      if (m_network != nullptr) {
+                        m_network->deactivateWiredConnection(conn);
+                      }
+                      PanelManager::instance().refresh();
+                    },
+                .showPrimaryBadge = primary && activeLinkCount() > 1,
+                .primary = primary,
+                .onMakePrimary =
+                    [this, conn]() {
+                      if (m_network != nullptr) {
+                        m_network->makePrimary(conn);
+                      }
+                      PanelManager::instance().refresh();
+                    },
+            }
+        );
+        auto* rowPtr = row.get();
+        wiredCard->addChild(std::move(row));
+        m_wiredRows.emplace(conn.path, rowPtr);
+      }
+
+      m_list->addChild(std::move(wiredCard));
+    }
 
     if (m_modem != nullptr && !m_modem->modems().empty()) {
       auto cellularCard = ui::column({
@@ -1459,7 +1548,7 @@ void NetworkTab::rebuildApList(Renderer& renderer) {
       m_list->addChild(std::move(wifiCard));
 
       // Live state (spinner visibility/animation, toggle checked) is owned by
-      // syncCurrentCard(), which runs every frame after the card is attached.
+      // syncLiveState(), which runs every frame after the card is attached.
       // rebuildApList() builds structure only and must not drive animations.
     }
   }
